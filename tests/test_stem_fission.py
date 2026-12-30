@@ -89,13 +89,13 @@ class SeparatorTest(unittest.TestCase):
                 mixture = 0.1 * torch.randn(2, 2, 16 * HOP_LENGTH)
                 features = torch.randn(2, 13, 2, 1024)
                 with (
-                    patch("stem_fission.separator.CPU_SPECTRAL_FRAMES", 1000),
+                    patch("stem_fission.separator.SPECTRAL_FRAMES", {}),
                     patch("stem_fission.separator.CPU_BLOCK_TOKENS", 1000),
                     sdpa_kernel(SDPBackend.MATH),
                 ):
                     expected = separator(mixture, features, passes=2)
                 with (
-                    patch("stem_fission.separator.CPU_SPECTRAL_FRAMES", 7),
+                    patch("stem_fission.separator.SPECTRAL_FRAMES", {"cpu": 7}),
                     patch("stem_fission.separator.CPU_BLOCK_TOKENS", 37),
                 ):
                     actual = separator(mixture, features, passes=2)

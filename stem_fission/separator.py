@@ -21,9 +21,10 @@ HOP_LENGTH = 441
 N_FREQS = N_FFT // 2 + 1
 HEAD_DIM = 64
 
-# Limit CPU working sets without shortening a sequence's attention context.
 CPU_BLOCK_TOKENS = 4096
-CPU_SPECTRAL_FRAMES = 32
+# Keep CPU working sets small. On MPS a math SDPA fallback could otherwise
+# allocate 801 * 8 * 256 * 1025 scores (>6 GiB in FP32) in one operation.
+SPECTRAL_FRAMES = {"cpu": 32, "mps": 128}
 
 
 @dataclass(frozen=True)
@@ -205,8 +206,9 @@ class SpectralAttention(nn.Module):
         x = x.flatten(0, 1)
         # Frequency attention is independent per frame. Keep the convolutions
         # outside the split so that their temporal context is unchanged.
-        if x.device.type == "cpu" and x.shape[0] > CPU_SPECTRAL_FRAMES:
-            x = torch.cat([self._attend(part) for part in x.split(CPU_SPECTRAL_FRAMES)])
+        size = SPECTRAL_FRAMES.get(x.device.type)
+        if size is not None and x.shape[0] > size:
+            x = torch.cat([self._attend(part) for part in x.split(size)])
         else:
             x = self._attend(x)
         return x.unflatten(0, (batch, frames))
