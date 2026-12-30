@@ -21,6 +21,10 @@ HOP_LENGTH = 441
 N_FREQS = N_FFT // 2 + 1
 HEAD_DIM = 64
 
+# Limit CPU working sets without shortening a sequence's attention context.
+CPU_BLOCK_TOKENS = 4096
+CPU_SPECTRAL_FRAMES = 32
+
 
 @dataclass(frozen=True)
 class SeparatorConfig:
@@ -117,11 +121,21 @@ class TransformerBlock(nn.Module):
         self.norm = rms_norm(dim)
 
     def forward(self, x: Tensor, rotary: Tensor) -> Tensor:
-        x = x + self.attention(x, rotary)
+        # Put the contiguous result first to keep the residual stream contiguous
+        # even when the input is a transposed view of the other axis.
+        x = self.attention(x, rotary) + x
         if self.conv is not None:
             x = x + self.conv(x)
         x = x + self.feed_forward(x)
         return self.norm(x)
+
+
+def _run_block(block: TransformerBlock, x: Tensor, rotary: Tensor) -> Tensor:
+    """Process complete sequences, keeping the CPU feed-forward expansion cache-friendly."""
+    if x.device.type == "cpu" and x.shape[0] * x.shape[1] > CPU_BLOCK_TOKENS:
+        size = max(1, CPU_BLOCK_TOKENS // x.shape[1])
+        return torch.cat([block(part.contiguous(), rotary) for part in x.split(size)])
+    return block(x, rotary)
 
 
 class AxialLayer(nn.Module):
@@ -135,9 +149,9 @@ class AxialLayer(nn.Module):
     def forward(self, x: Tensor, time_rotary: Tensor, band_rotary: Tensor) -> Tensor:
         """Updates the tokens ``x`` [batch, frames, bands, dim]."""
         batch, frames, bands, _ = x.shape
-        x = self.time(x.transpose(1, 2).flatten(0, 1), time_rotary)
+        x = _run_block(self.time, x.transpose(1, 2).flatten(0, 1), time_rotary)
         x = x.unflatten(0, (batch, bands)).transpose(1, 2)
-        x = self.band(x.flatten(0, 1), band_rotary)
+        x = _run_block(self.band, x.flatten(0, 1), band_rotary)
         return x.unflatten(0, (batch, frames))
 
 
@@ -188,13 +202,23 @@ class SpectralAttention(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         """Maps ``x`` [batch, frames, keys, dim] to [batch, frames, queries, dim]."""
         batch, frames, _, _ = x.shape
-        key_value = self.key_value(self.norm(x)).flatten(0, 1).unflatten(-1, (self.heads, 2, -1))
+        x = x.flatten(0, 1)
+        # Frequency attention is independent per frame. Keep the convolutions
+        # outside the split so that their temporal context is unchanged.
+        if x.device.type == "cpu" and x.shape[0] > CPU_SPECTRAL_FRAMES:
+            x = torch.cat([self._attend(part) for part in x.split(CPU_SPECTRAL_FRAMES)])
+        else:
+            x = self._attend(x)
+        return x.unflatten(0, (batch, frames))
+
+    def _attend(self, x: Tensor) -> Tensor:
+        key_value = self.key_value(self.norm(x)).unflatten(-1, (self.heads, 2, -1))
         k, v = key_value.permute(3, 0, 2, 1, 4)
-        q = self.queries.expand(batch * frames, -1, -1, -1)
+        q = self.queries.expand(x.shape[0], -1, -1, -1)
         # A broadcast batch dimension lets SDPA use fused kernels (including CPU flash
         # attention) without materializing [batch * frames, heads, queries, keys].
         x = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias.unsqueeze(0))
-        x = self.out(x.transpose(1, 2).flatten(-2)).unflatten(0, (batch, frames))
+        x = self.out(x.transpose(1, 2).flatten(-2))
 
         value, gate = self.feed_forward_in(self.feed_forward_norm(x)).chunk(2, dim=-1)
         return x + self.feed_forward_out(value * F.silu(gate))
@@ -214,6 +238,7 @@ class SpectralEncoder(nn.Module):
 
     def forward(self, spectrum: Tensor) -> Tensor:
         """Maps ``spectrum`` [batch, channels, frames, freqs] to [batch, frames, bands, dim]."""
+        spectrum = spectrum.contiguous(memory_format=torch.channels_last)
         x = self.norm_in(self.conv_in(spectrum).permute(0, 2, 3, 1))
         x = self.attention(x).permute(0, 3, 1, 2)
         return self.norm_out(self.conv_out(x).permute(0, 2, 3, 1))
@@ -318,7 +343,9 @@ class Separator(nn.Module):
         if embedding is not None:
             x = x + embedding
         x = _add_residual(x, residuals[0])
-        band_rotary = _rotary(self.config.bands, x.device)
+        # Both axes use the same frequencies and every stride starts at position zero.
+        rotary = _rotary(max(x.shape[1], self.config.bands), x.device)
+        band_rotary = rotary[: self.config.bands]
         skips: list[Tensor] = []
         stride = 1
         for layer, next_stride, residual in zip(self.layers, self.config.strides, residuals[1:]):
@@ -329,7 +356,7 @@ class Separator(nn.Module):
                 skip = skips.pop()
                 x = self.upsample[len(skips)](x, skip)
             stride = next_stride
-            x = layer(x, _rotary(x.shape[1], x.device), band_rotary)
+            x = layer(x, rotary[: x.shape[1]], band_rotary)
             x = _add_residual(x, residual)
         return self.decoder(x)
 

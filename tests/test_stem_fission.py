@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 
 import torch
 from torch import Tensor, nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from stem_fission import MODELS, QUALITY, StemSeparator, cli
 from stem_fission.audio import load_audio, save_wav
@@ -78,6 +79,27 @@ class Counter(nn.Module):
 
 
 class SeparatorTest(unittest.TestCase):
+    def test_cpu_tiles_match_unsplit_math_attention(self) -> None:
+        # Odd frame counts give both full and partial tiles at multiple strides.
+        # Include a batch boundary, a short conditioning signal and nonzero biases.
+        for name, config in VARIANTS.items():
+            with self.subTest(name):
+                separator = random_model(Separator, config)
+                mixture = 0.1 * torch.randn(2, 2, 16 * HOP_LENGTH)
+                features = torch.randn(2, 13, 2, 1024)
+                with (
+                    patch("stem_fission.separator.CPU_SPECTRAL_FRAMES", 1000),
+                    patch("stem_fission.separator.CPU_BLOCK_TOKENS", 1000),
+                    sdpa_kernel(SDPBackend.MATH),
+                ):
+                    expected = separator(mixture, features, passes=2)
+                with (
+                    patch("stem_fission.separator.CPU_SPECTRAL_FRAMES", 7),
+                    patch("stem_fission.separator.CPU_BLOCK_TOKENS", 37),
+                ):
+                    actual = separator(mixture, features, passes=2)
+                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
     def test_variants_separate_chunks_with_missing_features(self) -> None:
         mixture = 0.1 * torch.randn(2, 2, SAMPLE_RATE)
         for name, config in VARIANTS.items():
