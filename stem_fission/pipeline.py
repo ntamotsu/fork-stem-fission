@@ -151,27 +151,44 @@ class StemSeparator:
         else:
             last = max(0, samples - CHUNK_LENGTH)
             starts = [*range(0, last, hop), last]
-        mixture = F.pad(mixture, (padding, padding), mode="reflect")
+        if padding:
+            mixture = F.pad(mixture, (padding, padding), mode="reflect")
 
         names = [stem for stems in self.separators for stem in stems]
+        # Joint models predict every stem. Transfer, accumulate and resample only
+        # the requested ones, unless the residual needs the complete mixture.
+        indices = None
+        if self.residual not in self.stems and not set(names).issubset(self.stems):
+            keep = [i for i, name in enumerate(names) if name in self.stems]
+            indices = torch.tensor(keep, device=self.device)
+            names = [names[i] for i in keep]
+
         total = torch.zeros(len(names), *mixture.shape)
         weight = torch.zeros(mixture.shape[-1])
+        windows = {}
         for start in starts:
             end = min(start + CHUNK_LENGTH, mixture.shape[-1])
-            window = self._window(end - start, first=start == 0, last=end == mixture.shape[-1])
-            estimates = window * self._separate_chunk(mixture[:, start:end].to(self.device))
-            total[..., start:end] += estimates.cpu()
-            weight[start:end] += window.cpu()
-        return dict(zip(names, (total / weight)[..., padding : padding + samples]))
+            key = (end - start, start == 0, end == mixture.shape[-1])
+            if key not in windows:
+                windows[key] = self._window(*key)
+            window = windows[key]
+            estimates = self._separate_chunk(mixture[:, start:end].to(self.device))
+            if indices is not None:
+                estimates = estimates.index_select(0, indices)
+            estimates = estimates.cpu()
+            total[..., start:end] += window * estimates
+            weight[start:end] += window
+        song = slice(padding, padding + samples)
+        return dict(zip(names, total[..., song].div_(weight[song])))
 
     def _window(self, length: int, first: bool, last: bool) -> Tensor:
         """Weights of a chunk, which fades in and out except at the ends of the song."""
         fade = CHUNK_LENGTH // 10 if self.overlap > 1 else 0
-        window = torch.ones(length, device=self.device)
+        window = torch.ones(length)
         if not first:
-            window[:fade] = torch.linspace(0, 1, fade, device=self.device)[:length]
+            window[:fade] = torch.linspace(0, 1, fade)[:length]
         if not last:
-            window[length - fade :] = torch.linspace(1, 0, fade, device=self.device)
+            window[length - fade :] = torch.linspace(1, 0, fade)
         return window
 
     def _separate_chunk(self, chunk: Tensor) -> Tensor:
@@ -179,7 +196,9 @@ class StemSeparator:
         samples = chunk.shape[-1]
         chunk = chunk.unsqueeze(0)
         features = self.encoder(chunk)
-        mode = "reflect" if self.extend_edges and samples > CHUNK_LENGTH // 2 else "constant"
-        chunk = F.pad(chunk, (0, CHUNK_LENGTH - samples), mode=mode)
+        if samples < CHUNK_LENGTH:
+            mode = "reflect" if self.extend_edges and samples > CHUNK_LENGTH // 2 else "constant"
+            chunk = F.pad(chunk, (0, CHUNK_LENGTH - samples), mode=mode)
         estimates = [separator(chunk, features, self.passes) for separator in self.separators.values()]
-        return torch.cat(estimates, dim=1)[0, ..., :samples]
+        result = estimates[0] if len(estimates) == 1 else torch.cat(estimates, dim=1)
+        return result[0, ..., :samples]

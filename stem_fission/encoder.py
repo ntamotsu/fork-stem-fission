@@ -7,6 +7,7 @@
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -40,15 +41,24 @@ class EncoderConfig:
     loudest_channel: bool = False  # encode the louder channel instead of the mean of both
 
 
+@lru_cache(maxsize=4)
+@torch.inference_mode(False)
+def _mel_filters(device: torch.device) -> tuple[Tensor, Tensor]:
+    # melscale_fbanks checks its result with a device-to-host synchronization.
+    # Build these constants once, outside inference mode so autograd can reuse them.
+    with device:
+        window = torch.hann_window(N_FFT)
+        filters = melscale_fbanks(N_FFT // 2 + 1, 0.0, SAMPLE_RATE / 2, N_MELS, SAMPLE_RATE, "slaney", "slaney")
+    return window, filters
+
+
 def log_mel_spectrogram(audio: Tensor) -> Tensor:
     """Maps mono ``audio`` [batch, samples] at ``SAMPLE_RATE`` to [batch, samples // HOP_LENGTH, N_MELS]."""
     padding = (N_FFT - HOP_LENGTH) // 2
     audio = F.pad(audio, (padding, padding), mode="reflect")
-    window = torch.hann_window(N_FFT, device=audio.device)
+    window, filters = _mel_filters(audio.device)
     spectrum = torch.stft(audio, N_FFT, HOP_LENGTH, window=window, center=False, return_complex=True)
     magnitude = torch.view_as_real(spectrum).square().sum(-1).add(1e-9).sqrt()
-    with audio.device:
-        filters = melscale_fbanks(N_FFT // 2 + 1, 0.0, SAMPLE_RATE / 2, N_MELS, SAMPLE_RATE, "slaney", "slaney")
     mel = magnitude.transpose(1, 2) @ filters
     return (mel.clamp(min=1e-5).log() - MEL_MEAN) / MEL_STD
 
@@ -95,7 +105,8 @@ class AudioEncoder(nn.Module):
         """
         frames = math.ceil(audio.shape[-1] / separator.HOP_LENGTH)
         mono = resample(self._downmix(audio), separator.SAMPLE_RATE, SAMPLE_RATE)
-        mono = F.pad(mono, (0, max(0, STEP_LENGTH - mono.shape[-1])))  # at least one step
+        if mono.shape[-1] < STEP_LENGTH:
+            mono = F.pad(mono, (0, STEP_LENGTH - mono.shape[-1]))  # at least one step
         features = self._encode(log_mel_spectrogram(mono).to(self.norm.weight.dtype))
         return F.layer_norm(self._interpolate(features, frames), (FEATURE_DIM,))
 

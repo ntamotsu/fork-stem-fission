@@ -19,7 +19,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from stem_fission import MODELS, QUALITY, StemSeparator, cli
 from stem_fission.audio import load_audio, save_wav
-from stem_fission.encoder import AudioEncoder, EncoderConfig
+from stem_fission.encoder import AudioEncoder, EncoderConfig, _mel_filters, log_mel_spectrogram
 from stem_fission.pipeline import CHUNK_LENGTH
 from stem_fission.separator import HOP_LENGTH, SAMPLE_RATE, Separator, SeparatorConfig
 
@@ -131,6 +131,17 @@ class SeparatorTest(unittest.TestCase):
 
 
 class EncoderTest(unittest.TestCase):
+    def test_mel_filters_are_reused_outside_inference_too(self) -> None:
+        _mel_filters.cache_clear()
+        audio = torch.randn(1, 2400, requires_grad=True)
+        with torch.inference_mode():
+            expected = log_mel_spectrogram(audio)
+        actual = log_mel_spectrogram(audio)
+        self.assertEqual(_mel_filters.cache_info().hits, 1)
+        torch.testing.assert_close(actual, expected)
+        actual.sum().backward()
+        self.assertTrue(audio.grad.isfinite().all())
+
     def test_features_cover_every_frame_of_the_audio(self) -> None:
         encoder = random_model(AudioEncoder, ENCODER)
         for samples in (1, HOP_LENGTH, HOP_LENGTH + 1, SAMPLE_RATE):
@@ -147,6 +158,30 @@ class EncoderTest(unittest.TestCase):
 
 
 class StemSeparatorTest(unittest.TestCase):
+    def test_joint_model_only_resamples_needed_outputs(self) -> None:
+        class Joint(nn.Module):
+            def forward(self, mixture, features, passes):
+                return torch.stack((mixture * 0.25, mixture * 0.5), dim=1)
+
+        separator = StemSeparator(NoFeatures(), {("a", "b"): Joint()}, ["b"], residual="rest")
+        song = torch.randn(2, 4800)
+        with patch.object(separator, "_resample", wraps=separator._resample) as resample:
+            partial = separator.separate(song, 48000)
+            self.assertEqual(resample.call_count, 2)  # input and b
+        separator.stems = ("b", "rest", "a")
+        complete = separator.separate(song, 48000)
+        torch.testing.assert_close(partial["b"], complete["b"])
+        separator.stems = ("rest",)
+        torch.testing.assert_close(separator.separate(song, 48000)["rest"], complete["rest"])
+
+    def test_window_reuse_preserves_short_last_chunk(self) -> None:
+        separator = StemSeparator(NoFeatures(), {("a",): Identity()}, ["a"])
+        song = torch.randn(2, 3 * CHUNK_LENGTH + 17)
+        with patch.object(separator, "_window", wraps=separator._window) as window:
+            stems = separator.separate(song, SAMPLE_RATE)
+        self.assertEqual(window.call_count, 3)  # first, interior, partial last
+        torch.testing.assert_close(stems["a"], song)
+
     def test_overlapping_chunks_add_up_to_the_song(self) -> None:
         for extend_edges in (True, False):
             separator = StemSeparator(NoFeatures(), {("a",): Identity()}, ["a"], extend_edges=extend_edges)
