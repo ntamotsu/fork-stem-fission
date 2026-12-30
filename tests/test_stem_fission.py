@@ -21,6 +21,7 @@ from stem_fission import MODELS, QUALITY, StemSeparator, cli
 from stem_fission.audio import load_audio, save_wav
 from stem_fission.encoder import AudioEncoder, EncoderConfig, _mel_filters, log_mel_spectrogram
 from stem_fission.pipeline import CHUNK_LENGTH
+from stem_fission.rotary import apply_rotary, rotary_embedding
 from stem_fission.separator import HOP_LENGTH, SAMPLE_RATE, Separator, SeparatorConfig
 
 ENCODER = EncoderConfig(dim=128, depth=1, heads=2)
@@ -130,6 +131,18 @@ class SeparatorTest(unittest.TestCase):
         torch.testing.assert_close(tokens[0] - tokens[1], embedding.expand_as(tokens[0]), rtol=0, atol=1e-5)
 
 
+class RotaryTest(unittest.TestCase):
+    def test_compiled_rotation_matches_complex_multiply(self) -> None:
+        compiled = torch.compile(apply_rotary, backend="eager", fullgraph=True)
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(2, 13, 3, 80, dtype=dtype).transpose(1, 2)
+                rotary = rotary_embedding(torch.randn(13, 40))
+                expected = apply_rotary(x, rotary)
+                torch.testing.assert_close(apply_rotary(x, torch.view_as_real(rotary)), expected)
+                torch.testing.assert_close(compiled(x, torch.view_as_real(rotary)), expected)
+
+
 class EncoderTest(unittest.TestCase):
     def test_mel_filters_are_reused_outside_inference_too(self) -> None:
         _mel_filters.cache_clear()
@@ -158,6 +171,22 @@ class EncoderTest(unittest.TestCase):
 
 
 class StemSeparatorTest(unittest.TestCase):
+    @torch.inference_mode()
+    def test_compile_only_traces_repeated_blocks(self) -> None:
+        encoder = random_model(AudioEncoder, ENCODER).eval()
+        network = random_model(Separator, VARIANTS["pyramid"]).eval()
+        pipeline = StemSeparator(encoder, {("a", "b", "c", "d"): network}, ["a"])
+        mixture = 0.1 * torch.randn(1, 2, 10 * HOP_LENGTH)
+        expected = network(mixture, encoder(mixture))
+        with patch.object(nn.Module, "compile", autospec=True) as compile_block:
+            pipeline.compile(backend="eager", fullgraph=True)
+        blocks = [*encoder.blocks, *(block for layer in network.layers for block in (layer.time, layer.band))]
+        self.assertEqual([call.args[0] for call in compile_block.call_args_list], blocks)
+        for call in compile_block.call_args_list:
+            self.assertEqual(call.kwargs, {"backend": "eager", "fullgraph": True})
+        pipeline.compile(backend="eager", fullgraph=True)
+        torch.testing.assert_close(network(mixture, encoder(mixture)), expected)
+
     def test_joint_model_only_resamples_needed_outputs(self) -> None:
         class Joint(nn.Module):
             def forward(self, mixture, features, passes):
@@ -352,6 +381,18 @@ class CommandLineTest(unittest.TestCase):
         self.run_cli(song, "--output-dir", self.directory / "out")
         self.assertEqual(self.from_pretrained.call_args.args, ("v1-Large",))
         self.assertIsNone(self.from_pretrained.call_args.kwargs["quality"])
+        self.assertIsNone(self.from_pretrained.call_args.kwargs["dtype"])
+
+    def test_precision_and_compile_are_independent(self) -> None:
+        song = self.directory / "song.wav"
+        save_wav(song, self.song, 44100)
+        with patch.object(StemSeparator, "compile") as compile_blocks:
+            self.run_cli(song, "--output-dir", self.directory / "out", "--dtype", "float16")
+            compile_blocks.assert_not_called()
+            self.assertIs(self.from_pretrained.call_args.kwargs["dtype"], torch.float16)
+            self.run_cli(song, "--output-dir", self.directory / "out", "--compile")
+            compile_blocks.assert_called_once_with()
+            self.assertIsNone(self.from_pretrained.call_args.kwargs["dtype"])
 
     def test_never_overwrites_a_song(self) -> None:
         song = self.directory / "song.wav"

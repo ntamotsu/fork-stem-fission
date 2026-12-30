@@ -344,7 +344,7 @@ class Separator(nn.Module):
             x = x + embedding
         x = _add_residual(x, residuals[0])
         # Both axes use the same frequencies and every stride starts at position zero.
-        rotary = _rotary(max(x.shape[1], self.config.bands), x.device)
+        rotary = torch.view_as_real(_rotary(max(x.shape[1], self.config.bands), x.device))
         band_rotary = rotary[: self.config.bands]
         skips: list[Tensor] = []
         stride = 1

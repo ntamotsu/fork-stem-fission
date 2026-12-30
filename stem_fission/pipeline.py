@@ -109,6 +109,20 @@ class StemSeparator:
     def device(self) -> torch.device:
         return next(self.encoder.parameters()).device
 
+    def compile(self, **kwargs) -> None:
+        """Compile the repeated transformer blocks in place for long or repeated separations.
+
+        Options are forwarded to :meth:`torch.nn.Module.compile`. Compilation is lazy,
+        so the first call (and new input shapes) can be slower. Audio transforms,
+        chunk scheduling and the refinement loop stay eager.
+        """
+        for block in self.encoder.blocks:
+            block.compile(**kwargs)
+        for separator in self.separators.values():
+            for layer in separator.layers:
+                layer.time.compile(**kwargs)
+                layer.band.compile(**kwargs)
+
     @torch.inference_mode()
     def separate(self, waveform: Tensor, sample_rate: int) -> dict[str, Tensor]:
         """Separates ``waveform`` [channels, samples] into stereo stems of the same length and sample rate.

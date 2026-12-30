@@ -9,6 +9,8 @@ import argparse
 import sys
 from pathlib import Path
 
+import torch
+
 from stem_fission.audio import load_audio, save_wav
 from stem_fission.models import MODELS
 from stem_fission.pipeline import QUALITY, StemSeparator
@@ -32,6 +34,11 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("separated"), help="default: %(default)s")
     parser.add_argument("--weights-dir", type=Path, help="where weights are read from and downloaded to")
     parser.add_argument("--device", help="PyTorch device (default: cuda if available, otherwise cpu)")
+    parser.add_argument(
+        "--dtype", choices=("float32", "float16", "bfloat16"),
+        help="model precision (default: bfloat16 on CUDA, float32 elsewhere)",
+    )
+    parser.add_argument("--compile", action="store_true", help="compile transformer blocks (slower first call)")
     args = parser.parse_args()
     if len({song.stem for song in args.songs}) < len(args.songs):
         parser.error("songs must have distinct file names, ignoring extensions")
@@ -54,8 +61,11 @@ def main() -> None:
         stems=args.stems,
         quality=args.quality,
         device=args.device,
+        dtype=getattr(torch, args.dtype) if args.dtype else None,
         weights_dir=args.weights_dir,
     )
+    if args.compile:
+        separator.compile()
     if args.device is None and separator.device.type == "cpu":
         print("Using cpu (no CUDA device found); pass --device to use another accelerator.", file=sys.stderr)
     for song in args.songs:

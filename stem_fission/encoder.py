@@ -119,7 +119,7 @@ class AudioEncoder(nn.Module):
     def _encode(self, mel: Tensor) -> Tensor:
         """Maps ``mel`` [batch, frames, N_MELS] to [batch, steps, layers, FEATURE_DIM]."""
         x = self.patch_embedding(mel.unsqueeze(1)).permute(0, 2, 3, 1)  # [batch, steps, patches, dim]
-        rotary = self._rotary(x.shape[1], x.device)
+        rotary = torch.view_as_real(self._rotary(x.shape[1], x.device))
         x = self.patch_norm(x.flatten(1, 2))
         features = [self._pool(x)]
         for block in self.blocks[:-1]:
