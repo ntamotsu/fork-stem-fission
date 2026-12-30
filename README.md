@@ -13,6 +13,10 @@
 
 Stem Fission is a music source separation model. It takes a song and splits it into vocals, bass, drums, and other instruments. At the time of release, it's state-of-the-art, providing extremely high quality results. Human listeners rate the quality of its outputs just as highly as ground truth stems (on average).
 
+> **Inference optimization branch.** See the [performance guide](benchmarks/README.md) for installation
+> from this fork, CPU measurements, and commands to compare speed and waveform differences on CUDA or MPS.
+> The upstream installation commands below install Meta's original implementation.
+
 | Model | Input | Stems | Total Parameters | Storage Needed | vRAM Needed at bf16 |
 |---|---|---|---|---|---|
 | `v1-Large` (default) | Song | `vocals`, `drums`, `bass`, `other` | 1034M | 4.1 GB| 7 GB |
