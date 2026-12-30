@@ -120,3 +120,15 @@ Both inputs are synthetic. The WAV exercises resampling and partial-chunk paddin
 chunk. The reference ran first in separate processes on a shared VM. Use longer music and alternate
 the execution order on your hardware to estimate sustained performance. CUDA and MPS were unavailable
 on this machine.
+
+### Additional checks
+
+- With `--compile --warmup 1 --runs 1` on the same 8-second Small input, the first call took
+  68.47 s and the second took 38.91 s. The second output differed from the upstream eager output
+  by at most 7.46e-8. This was a single run with a previously used Inductor cache. Compilation
+  cost and steady-state throughput can vary substantially.
+- The released Large vocals network was also checked on the first 0.5 s of the synthetic signal.
+  Calling the encoder and separator directly with three refinement passes gave a maximum absolute
+  difference below 4.94e-8 in FP32. This checks refinement without the public API's 8-second padding.
+- All 32 unit tests passed on CPU with both PyTorch 2.11.0 and 2.16.0. Run them with
+  `python -m unittest discover tests`.
